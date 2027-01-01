@@ -1,5 +1,5 @@
 """
-Priyank Sharma 21 EMA (First Pullback) - Live NSE F&O Scanner
+Priyank Sharma 21 EMA (3-Candle, First Pullback Lock) - Live NSE F&O Scanner
 -----------------------------------------------------------------------------
 Scans the full F&O stock list (symbols stored cleanly without .NS / -EQ) on
 5-minute candles during live IST hours (09:30 - 14:00 IST max cutoff).
@@ -16,7 +16,7 @@ GitHub Secrets (Environment Variables):
   TELEGRAM_CHAT_ID    - (Optional) Your Telegram chat ID
   WHATSAPP_PHONE      - (Optional) Phone with country code, e.g. 9198XXXXXXXX
   WHATSAPP_APIKEY     - (Optional) CallMeBot API key
-  SL_BUFFER           - (Optional) Float 3.0 to 5.0 pts (default: 3.0)
+  SL_BUFFER           - (Optional) Float 2.0 to 5.0 pts (default: 3.0)
   FORCE_RUN           - Set "1" to bypass market-hours check while testing
 """
 
@@ -26,7 +26,7 @@ import smtplib
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -38,13 +38,12 @@ import yfinance as yf
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 IST = ZoneInfo("Asia/Kolkata")
 EMA_LEN = 21
-WINDOW = 3  # opposite candle must be 1st, 2nd or 3rd after the cross candle
-SL_BUFFER = min(max(float(os.getenv("SL_BUFFER", "3.0")), 3.0), 5.0)
+MIN_CONFIRM_BARS = 3  # Breakout bar counts as Candle #1
+SL_BUFFER = min(max(float(os.getenv("SL_BUFFER", "3.0")), 2.0), 5.0)
 T1_RR, T2_RR, T3_RR = 1.5, 2.0, 3.0
 
 START_IST = dtime(9, 30)
-CUTOFF_IST = dtime(14, 0)   # No entry from 14:00 IST onwards
-CUTOFF = CUTOFF_IST
+CUTOFF_IST = dtime(14, 0)   # Strict max 2:00 PM IST entry/email cutoff
 GRACE_IST = dtime(14, 5)    # 5-min grace to catch the final 13:55-14:00 candle
 STATE_FILE = Path("ema21_sent_state.json")
 
@@ -105,80 +104,193 @@ def save_sent_keys(today_str: str, keys: set[str]) -> None:
     STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def analyze_symbol(symbol: str, raw_df: pd.DataFrame, today_date, now=None) -> list[dict]:
-    df = raw_df.copy()
+def normalize_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    if not {"Open", "High", "Low", "Close"} <= set(df.columns):
-        return []
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    if len(df) < 30:
-        return []
-    df.index = (df.index.tz_localize("UTC") if df.index.tz is None else df.index).tz_convert(IST)
-    df["ema"] = df["Close"].ewm(span=EMA_LEN, adjust=False).mean()
-    df["pc"] = df["Close"].shift(1)
-    df["pe"] = df["ema"].shift(1)
-    today = df[df.index.date == today_date]
-    now = now or datetime.now(IST)
+    cols = [c for c in ["Open", "High", "Low", "Close"] if c in df.columns]
+    if len(cols) < 4:
+        return pd.DataFrame()
+    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    if df.empty:
+        return df
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert(IST)
+    else:
+        df.index = df.index.tz_convert(IST)
+    return df
 
-    side, count, level, stop, setup_ts = 0, 0, None, None, None  # pending setup
-    pos, ep, sl, t1, t2, t3, stage = 0, 0, 0, 0, 0, 0, 0          # open trade
+
+def analyze_symbol(clean_symbol: str, raw_df: pd.DataFrame, today_date) -> list[dict]:
+    """
+    Exact Pine Script v6 state machine on 5m candles for today's IST session:
+      - EMA 21 on full 5d window (matches TradingView/Pine ta.ema)
+      - Breakout candle counts as Candle #1
+      - Locks ONLY the FIRST red candle (Long) or FIRST green candle (Short)
+        on/after Candle #3 (never overwritten by later pullback candles)
+      - Confirmed ENTRY triggers when price breaks that first candle's high/low
+      - SL = first pullback candle low - SL_BUFFER (Buy) or high + SL_BUFFER (Sell)
+      - T1 = 1.5R (SL->BE), T2 = 2.0R, T3 = 3.0R using 1R = |Entry - SL|
+    """
+    df = normalize_ohlc(raw_df)
+    if df.empty or len(df) < 30:
+        return []
+
+    df["EMA21"] = df["Close"].ewm(span=EMA_LEN, adjust=False).mean()
+    df["prev_close"] = df["Close"].shift(1)
+    df["prev_ema"] = df["EMA21"].shift(1)
+
+    today_df = df[df.index.date == today_date]
+    if today_df.empty:
+        return []
+
+    setup_dir = 0
+    bars_since_break = 0
+    waiting_entry = False
+    pending_entry = None
+    pending_sl = None
+    setup_time = None
+
+    in_trade = False
+    trade_dir = 0
+    sl_price = None
+    t1_price = None
+    t3_price = None
+    t1_hit = False
+
     signals = []
-    recent = max(0, len(today) - 3)  # forming candle + 2 completed
+    # Alert only for newly triggered entries in the latest 2 completed bars
+    recent_start_idx = max(0, len(today_df) - 2)
 
-    for i, (ts, r) in enumerate(today.iterrows()):
-        o, h, l, c, ema = (float(r[k]) for k in ("Open", "High", "Low", "Close", "ema"))
+    for i, (ts, row) in enumerate(today_df.iterrows()):
+        o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+        ema = float(row["EMA21"])
+        pc = float(row["prev_close"]) if pd.notna(row["prev_close"]) else c
+        pe = float(row["prev_ema"]) if pd.notna(row["prev_ema"]) else ema
 
-        # 1) entry: break of the locked candle
-        if level is not None and (h >= level if side == 1 else l <= level):
-            if pos == 0 and ts.time() < CUTOFF:
-                pos, sl, stage = side, stop, 0
-                ep = max(o, level) if side == 1 else min(o, level)  # gap open
-                risk = abs(ep - sl)
-                t1, t2, t3 = (ep + side * risk * x for x in (T1_RR, T2_RR, T3_RR))
-                if i >= recent:
-                    name = "BUY" if side == 1 else "SELL"
-                    signals.append({
-                        "symbol": symbol, "side": name,
-                        "entry": round(ep, 2), "sl": round(sl, 2),
-                        "t1": round(t1, 2), "t2": round(t2, 2), "t3": round(t3, 2),
-                        "risk": round(risk, 2),
-                        "setup_time": setup_ts.strftime("%H:%M"),
-                        "entry_time": ts.strftime("%H:%M"),
-                        "key": f"{symbol}|{name}|{ts:%Y-%m-%d_%H:%M}",
-                    })
-            side, level = 0, None
-
-        # 2) trade management (SL first, then targets)
-        if pos:
-            if (l <= sl) if pos == 1 else (h >= sl):
-                pos = 0
-            else:
-                best = h if pos == 1 else l
-                if stage < 1 and pos * (best - t1) >= 0:
-                    stage, sl = 1, ep
-                if stage < 2 and pos * (best - t2) >= 0:
-                    stage, sl = 2, t1
-                if pos * (best - t3) >= 0:
-                    pos = 0
-
-        # 3) setup: only on completed candles
-        if ts + timedelta(minutes=5) > now or pd.isna(r["pc"]):
+        if in_trade:
+            if trade_dir == 1:
+                if l <= sl_price:
+                    in_trade = False
+                else:
+                    if not t1_hit and h >= t1_price:
+                        t1_hit = True
+                        sl_price = pending_entry
+                    if h >= t3_price:
+                        in_trade = False
+            elif trade_dir == -1:
+                if h >= sl_price:
+                    in_trade = False
+                else:
+                    if not t1_hit and l <= t1_price:
+                        t1_hit = True
+                        sl_price = pending_entry
+                    if l <= t3_price:
+                        in_trade = False
             continue
-        if (side == 1 and c < ema) or (side == -1 and c > ema):
-            side, level = 0, None
-        cross_up = c > ema and r["pc"] <= r["pe"] and c > o
-        cross_dn = c < ema and r["pc"] >= r["pe"] and c < o
-        if cross_up or cross_dn:
-            side, count, level = (1 if cross_up else -1), 0, None
-        elif side and level is None:
-            count += 1
-            if count <= WINDOW and (c < o if side == 1 else c > o):
-                level = h if side == 1 else l
-                stop = l - SL_BUFFER if side == 1 else h + SL_BUFFER
-                setup_ts = ts
-            elif count >= WINDOW:
-                side = 0
+
+        bar_time = ts.time()
+        can_enter = START_IST <= bar_time <= CUTOFF_IST
+
+        if waiting_entry and can_enter and pending_entry is not None and pending_sl is not None:
+            if setup_dir == 1 and h >= pending_entry:
+                r_val = pending_entry - pending_sl
+                if r_val > 0:
+                    entry = pending_entry
+                    sl = pending_sl
+                    t1 = entry + r_val * T1_RR
+                    t2 = entry + r_val * T2_RR
+                    t3 = entry + r_val * T3_RR
+                    if i >= recent_start_idx:
+                        signals.append({
+                            "symbol": clean_symbol,
+                            "side": "BUY",
+                            "entry": round(entry, 2),
+                            "sl": round(sl, 2),
+                            "t1": round(t1, 2),
+                            "t2": round(t2, 2),
+                            "t3": round(t3, 2),
+                            "risk": round(r_val, 2),
+                            "setup_time": setup_time.strftime("%H:%M") if setup_time else "-",
+                            "entry_time": ts.strftime("%H:%M"),
+                            "key": f"{clean_symbol}|BUY|{ts.strftime('%Y-%m-%d_%H:%M')}",
+                        })
+                    in_trade = True
+                    trade_dir = 1
+                    sl_price, t1_price, t3_price = sl, t1, t3
+                    t1_hit = False
+                    setup_dir = 0
+                    waiting_entry = False
+                    continue
+
+            elif setup_dir == -1 and l <= pending_entry:
+                r_val = pending_sl - pending_entry
+                if r_val > 0:
+                    entry = pending_entry
+                    sl = pending_sl
+                    t1 = entry - r_val * T1_RR
+                    t2 = entry - r_val * T2_RR
+                    t3 = entry - r_val * T3_RR
+                    if i >= recent_start_idx:
+                        signals.append({
+                            "symbol": clean_symbol,
+                            "side": "SELL",
+                            "entry": round(entry, 2),
+                            "sl": round(sl, 2),
+                            "t1": round(t1, 2),
+                            "t2": round(t2, 2),
+                            "t3": round(t3, 2),
+                            "risk": round(r_val, 2),
+                            "setup_time": setup_time.strftime("%H:%M") if setup_time else "-",
+                            "entry_time": ts.strftime("%H:%M"),
+                            "key": f"{clean_symbol}|SELL|{ts.strftime('%Y-%m-%d_%H:%M')}",
+                        })
+                    in_trade = True
+                    trade_dir = -1
+                    sl_price, t1_price, t3_price = sl, t1, t3
+                    t1_hit = False
+                    setup_dir = 0
+                    waiting_entry = False
+                    continue
+
+        cross_up = c > ema and pc <= pe
+        cross_dn = c < ema and pc >= pe
+
+        if cross_up:
+            setup_dir = 1
+            bars_since_break = 1
+            waiting_entry = False
+            pending_entry = pending_sl = setup_time = None
+        elif cross_dn:
+            setup_dir = -1
+            bars_since_break = 1
+            waiting_entry = False
+            pending_entry = pending_sl = setup_time = None
+        elif setup_dir == 1:
+            if c < ema:
+                setup_dir = 0
+                bars_since_break = 0
+                waiting_entry = False
+                pending_entry = pending_sl = setup_time = None
+            else:
+                bars_since_break += 1
+                if not waiting_entry and bars_since_break >= MIN_CONFIRM_BARS and c < o:
+                    pending_entry = h
+                    pending_sl = l - SL_BUFFER
+                    setup_time = ts
+                    waiting_entry = True
+        elif setup_dir == -1:
+            if c > ema:
+                setup_dir = 0
+                bars_since_break = 0
+                waiting_entry = False
+                pending_entry = pending_sl = setup_time = None
+            else:
+                bars_since_break += 1
+                if not waiting_entry and bars_since_break >= MIN_CONFIRM_BARS and c > o:
+                    pending_entry = l
+                    pending_sl = h + SL_BUFFER
+                    setup_time = ts
+                    waiting_entry = True
 
     return signals
 
@@ -225,8 +337,8 @@ def send_email(signals: list[dict], now_ist: datetime) -> None:
     html = f"""
     <html>
       <body style="font-family:Arial,sans-serif;font-size:13px;color:#111;">
-        <h3 style="margin-bottom:6px;">EMA 21 Confirmed Entries &mdash; {ts_label}</h3>
-        <p style="margin-top:0;color:#555;">SL Buffer: {SL_BUFFER} pts | T1=1.5R (SL&rarr;Entry) | T2=2R (SL&rarr;T1) | T3=3R</p>
+        <h3 style="margin-bottom:6px;">EMA 21 (3-Candle) Confirmed Entries &mdash; {ts_label}</h3>
+        <p style="margin-top:0;color:#555;">SL Buffer: {SL_BUFFER} pts | T1=1.5R (SL&rarr;BE) | T2=2R | T3=3R</p>
         <table style="border-collapse:collapse;width:100%;max-width:760px;">
           <thead>
             <tr style="background:#f2f4f8;">
